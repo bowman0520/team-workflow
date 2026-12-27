@@ -1,6 +1,6 @@
 interface:
   display_name: "team"
-  short_description: "手动调用，GPT 或 Neon 主控，Neon 写前端，GPT 写后端，Sol 审查，Opus 需许可"
+  short_description: "Astra 或 Neon 主控，Neon 写前端，普通小后端可 --small-backend（≤3 文件且 ≤50 行），高风险后端交 GPT 并自动 deep，Opus 需许可"
   default_prompt: "$team "
 policy:
   allow_implicit_invocation: false

@@ -5,6 +5,10 @@ import re
 STEPS = ("review-pass", "review-reject")
 
 
+def role(data, deep=False):
+    return "deep" if deep or data.get("risk") == "high" else "sol"
+
+
 def previous(events):
     # Count completed reviews, not builds. A discarded build may never have been reviewed.
     for event in reversed(events):

@@ -1,6 +1,5 @@
 """Exercise checkpoints across processes without touching real tasks or models."""
 import json
-import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -18,6 +17,19 @@ FIXTURES = {
     "polish": ("antigravity", "gemini-4-neon", "thought_level", "medium"),
     "opus": ("antigravity", "claude-opus-5-5", "thought_level", "high"),
 }
+
+
+def fixture_repo(folder, env):
+    """Import a fixed local Git fixture in a fresh temporary directory only."""
+    def git(*args, payload=None):
+        return subprocess.run(["git", *args], input=payload, env=env, cwd=folder,
+                              check=True, capture_output=True).stdout
+    git("init", "-q")
+    ref = git("symbolic-ref", "HEAD").strip()
+    git("fast-import", "--quiet", payload=b"commit " + ref + b"\n"
+        b"committer Fixture <fixture@example.invalid> 1700000000 +0000\n"
+        b"data 4\nbase\nM 100644 inline index.txt\ndata 7\ninitial\n\ndone\n")
+    git("read-tree", "--reset", "-u", "HEAD")
 
 
 def fake_receipt(actor, step="x"):
@@ -42,8 +54,11 @@ class TeamRun(unittest.TestCase):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.home = Path(root.name)
-        self.env = dict(os.environ, HOME=str(self.home), T3CODE_THREAD_ID="main",
-                        CODEX_THREAD_ID="native")
+        # Only supply fixture identities. Never inherit Antigravity, T3, Codex,
+        # AGENT_CAST_ACTIVE or a parent repository's Git environment.
+        self.env = dict(HOME=str(self.home), PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+                        GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1",
+                        T3CODE_THREAD_ID="main", CODEX_THREAD_ID="native")
         db = self.home / ".t3/userdata/statev2.sqlite"
         db.parent.mkdir(parents=True)
         self.runs = sqlite3.connect(db)
@@ -64,7 +79,8 @@ class TeamRun(unittest.TestCase):
     def call(self, *args, text="", blocked=False, cwd=None):
         p = subprocess.run([sys.executable, SCRIPT, *args],
                            env=self.env,
-                           input=text, text=True, capture_output=True, cwd=cwd or self.home)
+                           input=text, text=True, capture_output=True,
+                           cwd=cwd or getattr(self, "project", self.home))
         if blocked:
             self.assertNotEqual(p.returncode, 0, p.stdout)
             return p.stderr
@@ -230,6 +246,233 @@ class TeamRun(unittest.TestCase):
         self.assertEqual(self.call("check")["model"], "gpt-6.3-astra")
         del self.env["CODEX_THREAD_ID"]
         self.assertIn("无法确认", self.call("check", blocked=True))
+
+    def test_antigravity_identity_does_not_fall_back_to_codex(self):
+        self.env.pop("T3CODE_THREAD_ID")
+        session = str(uuid.uuid4())
+        self.env.update(ANTIGRAVITY_CONVERSATION_ID=session, ANTIGRAVITY_AGENT="1",
+                        ANTIGRAVITY_ROOT_CONVERSATION_ID=session)
+        db = self.home / ".codex/state_5.sqlite"
+        db.parent.mkdir()
+        conn = sqlite3.connect(db)
+        self.addCleanup(conn.close)
+        with conn:
+            conn.execute("CREATE TABLE threads (id TEXT, model TEXT, archived INTEGER)")
+            conn.execute("INSERT INTO threads VALUES ('native', 'gpt-6.3-astra', 0)")
+        self.assertIn("无法确认", self.call("check", blocked=True))
+
+    def test_high_risk_forces_deep_and_blocks_both_sol_verdicts(self):
+        self.assertIn("medium", self.add("facts", "--tier", "small", "--risk", "high", blocked=True))
+        s = self.add("facts", "--tier", "medium", "--risk", "high")
+        self.assertEqual(s["reviewer"], "deep (high-risk required)")
+        self.add("approval")
+        self.add("start", "--scope", "backend")
+        self.build("self")
+        brief = self.call("review-brief", self.ident, "--revision", "build-A", text="风险")
+        self.assertEqual(brief["target"]["options"], {"reasoningEffort": "xhigh"})
+        for verdict in ("pass", "reject"):
+            self.assertIn("expected deep", self.review(verdict, blocked=True))
+        self.review("pass", "deep")
+        self.assertEqual(self.accept()["state"], "accepted")
+
+    def test_high_risk_upgrade_and_full(self):
+        self.assertEqual(self.facts("small")["risk"], "normal")
+        self.add("upgrade", "--tier", "medium", "--risk", "high")
+        self.assertIn("降级", self.add("upgrade", "--tier", "large", "--risk", "normal", blocked=True))
+        self.assertEqual(self.add("upgrade", "--tier", "large")["risk"], "high")
+        self.ident = self.call("new", "--full", text="test")["id"]
+        self.assertEqual(self.add("facts", "--tier", "small", "--risk", "high")["tier"], "large")
+
+    def test_same_tier_high_risk_full_and_legacy(self):
+        self.run_model("gemini-4-neon", "neon")
+        self.env["T3CODE_THREAD_ID"] = "neon"
+        for tier, legacy in (("large", False), ("large", True), ("medium", True)):
+            with self.subTest(tier=tier, legacy=legacy):
+                self.ident = self.call("new", text="legacy" if legacy else "/team full test")["id"]
+                self.assertEqual(self.facts(tier if legacy else "small")["tier"], tier)
+                if tier == "large":
+                    self.choose("A")
+                    self.add("plan-neon")
+                    self.add("plan-gpt", actor="gpt")
+                    self.add("decision")
+                if legacy:
+                    self.add("approval")
+                    path = self.home / ".local/state/team" / (self.ident + ".json")
+                    data = json.loads(path.read_text())
+                    self.assertEqual(data["schema"], 2)
+                    for entry in [data, *data["events"]]:
+                        entry.pop("risk", None)
+                    path.write_text(json.dumps(data))
+                flags = ("upgrade", "--tier", tier, "--risk", "high")
+                s = self.add(*flags)
+                self.assertEqual((s["tier"], s["risk"], s["reviewer"]),
+                                 (tier, "high", "deep (high-risk required)"))
+                if tier == "large":
+                    self.add("plan-neon")
+                    self.add("plan-gpt", actor="gpt")
+                    self.add("decision")
+                self.add(*flags, blocked=True)
+                self.add("approval")
+                self.assertIn("高风险", self.add("start", "--scope", "backend", "--small-backend", blocked=True))
+                self.add("start", "--scope", "backend")
+                self.build("gpt")
+                brief = self.call("review-brief", self.ident, "--revision", "build-A", text="风险")
+                self.assertEqual(brief["target"]["options"], {"reasoningEffort": "xhigh"})
+                self.assertIn("expected deep", self.review("pass", blocked=True))
+                self.review("pass", "deep")
+
+    def test_schema_two_without_risk_or_small_backend(self):
+        self.facts("medium")
+        self.add("approval")
+        self.add("start", "--scope", "backend")
+        path = self.home / ".local/state/team" / (self.ident + ".json")
+        data = json.loads(path.read_text())
+        self.assertEqual(data["schema"], 2)
+        for entry in [data, *data["events"]]:
+            entry.pop("risk", None)
+            entry.pop("smallBackend", None)
+        path.write_text(json.dumps(data))
+        self.assertIsNone(self.call("status", self.ident)["risk"])
+        self.assertEqual(self.call("show", self.ident), data)
+        self.build("self")
+        self.review("pass")
+        self.assertEqual(self.accept()["state"], "accepted")
+
+    def neon_backend(self, risk="normal", repo=True):
+        self.run_model("gemini-4-neon", "neon")
+        self.env["T3CODE_THREAD_ID"] = "neon"
+        self.project = self.home / "project"
+        self.project.mkdir()
+        if repo:
+            fixture_repo(self.project, self.env)
+        self.ident = self.call("new", text="backend")["id"]
+        self.add("facts", "--tier", "medium", "--risk", risk)
+        self.add("approval")
+
+    def test_small_backend_requires_explicit_eligible_start(self):
+        self.assertIn("仅用于", self.add("facts", "--small-backend", blocked=True))
+        self.assertIn("仅用于", self.call("status", self.ident, "--risk", "high", blocked=True))
+        self.facts("small")
+        self.add("approval")
+        flags = ("start", "--scope", "backend", "--small-backend")
+        self.assertIn("仅 Neon", self.add(*flags, blocked=True))
+        self.neon_backend(repo=False)
+        self.assertIn("前端", self.add("start", "--scope", "frontend", "--small-backend", blocked=True))
+        self.assertIn("基线提交", self.add(*flags, blocked=True))
+        subprocess.run(["git", "init", "-q"], cwd=self.project, env=self.env, check=True)
+        self.assertIn("基线提交", self.add(*flags, blocked=True))
+
+    def test_high_risk_neon_cannot_self_build_backend(self):
+        self.neon_backend("high")
+        self.assertIn("高风险", self.add("start", "--scope", "mixed", "--small-backend", blocked=True))
+        self.assertFalse(self.add("start", "--scope", "backend")["implementation"]["selfAllowed"])
+        self.build("self", blocked=True)
+
+    def test_small_backend_boundary_and_recovery(self):
+        self.neon_backend()
+        work = self.add("start", "--scope", "backend", "--small-backend")["implementation"]
+        self.assertTrue(work["selfAllowed"])
+        event = self.call("show", self.ident)["events"][-1]
+        self.assertTrue(event["smallBackend"])
+        self.assertRegex(event["base"], "^[a-f0-9]{40,64}$")
+        (self.project / "index.txt").write_text("changed")
+        subprocess.run(["git", "add", "index.txt"], cwd=self.project, env=self.env, check=True)
+        (self.project / "new\tfile").write_text("a\n" * 47)
+        extra = self.project / "new\nfile"
+        extra.write_text("b\nc")
+        self.assertIn("51 行", self.build("self", blocked=True))
+        extra.write_text("b")
+        self.build("self")
+        self.review("pass")
+        self.accept()
+
+    def test_small_backend_counts_staged_lines_once_even_if_worktree_restored(self):
+        self.neon_backend()
+        self.add("start", "--scope", "backend", "--small-backend")
+        path = self.project / "index.txt"
+        original = path.read_bytes()
+        path.write_bytes(b"x\n" * 80 + original)
+        subprocess.run(["git", "add", path.name], cwd=self.project, env=self.env, check=True)
+        path.write_bytes(original)
+        self.assertIn("1 文件 / 80 行", self.build("self", blocked=True))
+        path.write_bytes(b"x\n" * 30 + original)
+        subprocess.run(["git", "add", path.name], cwd=self.project, env=self.env, check=True)
+        self.build("self")
+
+    def test_small_backend_combines_per_file_maxima(self):
+        self.neon_backend()
+        self.add("start", "--scope", "backend", "--small-backend")
+        staged = self.project / "extra"
+        staged.write_text("a\n" * 25)
+        subprocess.run(["git", "add", staged.name], cwd=self.project, env=self.env, check=True)
+        staged.unlink()
+        path = self.project / "index.txt"
+        path.write_bytes(b"x\n" * 26 + path.read_bytes())
+        self.assertIn("2 文件 / 51 行", self.build("self", blocked=True))
+
+    def test_small_backend_rejects_staged_special_files_and_binary(self):
+        self.neon_backend()
+        self.add("start", "--scope", "backend", "--small-backend")
+        path = self.project / "extra"
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=self.project, env=self.env, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        path.symlink_to("index.txt")
+        git("add", path.name)
+        self.assertIn("链接或特殊文件", self.build("self", blocked=True))
+        path.unlink()
+        self.assertIn("链接或特殊文件", self.build("self", blocked=True))
+        git("update-index", "--cacheinfo", "160000", git("rev-parse", "HEAD"), path.name)
+        self.assertIn("链接或特殊文件", self.build("self", blocked=True))
+        git("rm", "--cached", "-f", path.name)
+        path.write_bytes(b"x\0y")
+        git("add", path.name)
+        path.unlink()
+        self.assertIn("二进制", self.build("self", blocked=True))
+
+    def test_small_backend_counts_new_head_and_renames(self):
+        self.neon_backend()
+        self.add("start", "--scope", "backend", "--small-backend")
+        # Import the next fixture revision; an empty working diff against HEAD must not pass.
+        def git(*args, payload=None):
+            return subprocess.run(["git", *args], cwd=self.project, env=self.env, input=payload,
+                                  check=True, capture_output=True).stdout
+        ref = git("symbolic-ref", "HEAD").strip()
+        base = git("rev-parse", "HEAD").strip()
+        git("fast-import", "--quiet", payload=b"commit " + ref + b"\n"
+            b"committer Fixture <fixture@example.invalid> 1700000001 +0000\ndata 4\nnext\nfrom "
+            + base + b"\nR index.txt renamed\nM 100644 inline extra\ndata 102\n" + b"x\n" * 51 + b"\n\ndone\n")
+        git("read-tree", "--reset", "-u", "HEAD")
+        self.assertEqual(git("status", "--porcelain"), b"")
+        self.assertIn("2 文件 / 51 行", self.build("self", blocked=True))
+
+    def test_small_backend_mixed_overflow_then_handoff(self):
+        self.neon_backend()
+        self.add("start", "--scope", "mixed", "--small-backend")
+        for n in range(4):
+            (self.project / str(n)).write_text("a")
+        self.assertIn("4 文件", self.add("backend-done", "--self", blocked=True))
+        (self.project / "3").write_text("x\n" * 50)
+        self.assertIn("53 行", self.add("backend-done", "--self", blocked=True))
+        self.assertEqual(self.add("changed")["next"], ["start"])
+        self.add("start", "--scope", "mixed")
+        self.add("backend-done", "--self", blocked=True)
+        self.add("backend-done", actor="gpt")
+        self.build("self")
+
+    def test_small_backend_rejects_binary_and_links(self):
+        self.neon_backend()
+        self.add("start", "--scope", "backend", "--small-backend")
+        path = self.project / "extra"
+        path.symlink_to("missing")
+        self.assertIn("链接", self.build("self", blocked=True))
+        path.unlink()
+        for file in (path, self.project / "index.txt"):
+            file.write_bytes(b"x\0y")
+            self.assertIn("二进制", self.build("self", blocked=True))
+            file.unlink()
 
     def test_unavailable_database_fails_before_writing(self):
         with tempfile.TemporaryDirectory() as empty:

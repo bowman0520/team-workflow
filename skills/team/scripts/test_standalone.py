@@ -72,11 +72,7 @@ class Standalone(unittest.TestCase):
         self.env = dict(HOME=str(root), PATH="/usr/bin:/bin:/usr/sbin:/sbin",
                         CODEX_THREAD_ID="standalone", PYTHONDONTWRITEBYTECODE="1",
                         AGENT_CAST_CONFIG=str(root / "config.json"), GIT_CONFIG_NOSYSTEM="1")
-        self.git("init", "-q")
-        (self.home / "index.txt").write_text("initial")
-        self.git("add", ".")
-        self.git("-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture",
-                 "commit", "-qm", "base")
+        test_team.fixture_repo(self.home, self.env)
         (root / ".codex").mkdir()
         with sqlite3.connect(root / ".codex/state_5.sqlite") as db:
             db.execute("CREATE TABLE threads(id TEXT, model TEXT, archived INTEGER)")
@@ -171,6 +167,45 @@ class Standalone(unittest.TestCase):
         self.facts("small")
         self.add("approval")
         self.add("start", "--scope", "frontend")
+        self.build("self")
+        self.accept()
+        self.assertFalse((self.root/"calls").exists())
+
+    def test_high_risk_review_always_xhigh(self):
+        self.add("facts", "--tier", "medium", "--risk", "high")
+        self.add("approval")
+        self.add("start", "--scope", "backend")
+        self.build("self")
+        r = self.cast("review", "--revision", "build-A")["receipt"]
+        self.assertEqual((r["role"], r["executedModel"], r["observedEffort"]),
+                         ("deep", "gpt-6.3-astra", "xhigh"))
+        path = self.root / ".local/state/team" / (self.ident + ".json")
+        original = path.read_bytes()
+        changed = json.loads(original)
+        changed["result"]["role"] = "sol"
+        path.write_text(json.dumps(changed))
+        self.assertIn("回执角色不符", self.add("review-pass", "--result", r["taskId"],
+                      "--revision", "build-A", text=test_team.assessment(), blocked=True))
+        path.write_bytes(original)
+        self.add("review-pass", "--result", r["taskId"], "--revision", "build-A",
+                 text=test_team.assessment())
+        self.accept()
+
+    def test_neon_small_backend_mixed(self):
+        self.use_agy()
+        def run(*args, **kwargs):
+            self.observe()
+            return test_team.TeamRun.call(self, *args, **kwargs)
+        self.call = run
+        self.ident = self.call("new", text="mixed")["id"]
+        self.facts("small")
+        self.add("approval")
+        self.add("start", "--scope", "mixed", "--small-backend")
+        (self.home/"api").write_text("x\n" * 51)
+        self.assertIn("51 行", self.add("backend-done", "--self", blocked=True))
+        (self.home/"api").write_text("x\n" * 50)
+        self.add("backend-done", "--self")
+        (self.home/"ui").write_text("y\n" * 80)
         self.build("self")
         self.accept()
         self.assertFalse((self.root/"calls").exists())

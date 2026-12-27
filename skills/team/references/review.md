@@ -2,9 +2,11 @@
 
 中型、大型任务在 built 后每个版本只派一次独立审查。用同级 agent-cast 的 review 场景生成只读任务书，审查员只报告问题。主控核实并决定退回或通过，另做实际验收。小型任务沿用主控验收。
 
+Neon 主控仅可在有提交的 Git 项目中以 `start --scope backend|mixed --small-backend` 自写非高风险小块后端（≤3 文件且 ≤50 行），中大型仍须独立审查。高风险后端交 GPT。
+
 ## 派单
 
-1. 先查 `T status ID`。有在途任务、reviewRequestId 或 pendingResult 时，先核实原委派和结果，不能再派一个。确认本次涉及资金、权限或登录、对外发送、生产数据写入时加 `--deep` 选 Astra XHigh，其余用 Sol High。
+1. 先查 `T status ID`。有在途任务、reviewRequestId 或 pendingResult 时，先核实原委派和结果，不能再派一个。`--risk high` 强制至少 medium，首审和复核自动 deep（Astra XHigh），通过与退回均拒绝 Sol 回执。普通任务默认 Sol High，可手动 `--deep`。
 2. 从标准输入给出脱敏的原需求、验收项、变更范围与基线、未跟踪文件和已提交改动。复核还要给上轮问题逐项对应的修法、验收退回项、本次新增改动及证据。不要给凭据、私密数据、无关改动或对话全文。核实范围后再派，资料不够先补全。
 3. T3 执行 `T review-brief ID --revision V`，它只生成任务书。将返回的 task、target 和 clientRequestId 原样交给一次原生 delegate_task，使用 review 角色。确保新会话可以看到该版本。恢复时从 `T show ID` 的本轮 built.brief 查原请求，核实是否已发送，不能另造请求号。独立 Codex 或反重力直接执行 `T cast ID review --revision V`，它自行生成相同规则并派工，不再另外调用审查。
 4. first 核对本次需求、上下游、项目约定、同类遗漏和测试是否有效。按高、中、低列出文件位置、触发过程和后果，合并同因问题，不挑风格。recheck 仍用新会话，只查修复是否完整、修法引入及本轮新增的高、中风险。沿用原编号，不翻旧账、不重报低风险。两次之间若未完成过审查或任务升级扩围，重新首审。

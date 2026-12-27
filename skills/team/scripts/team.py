@@ -190,11 +190,13 @@ def status(data):
     else:
         state = "active"
     pending = pending_opus(events)
-    result = dict(id=data["id"], cwd=data["cwd"], next=choices, state=state, tier=tier,
+    result = dict(id=data["id"], cwd=data["cwd"], next=choices, state=state, tier=tier, risk=data.get("risk"),
                 reviewer=None if tier in (None, "small") else "sol (deep for sensitive files)",
                 rounds=sum(e["step"] == "start" for e in events), roundLimit=round_limit(events),
                 opusReservations=sum(e["step"] == "reserve-opus" for e in events),
                 pendingOpus=pending and pending["requestId"])
+    if data.get("risk") == "high":
+        result["reviewer"] = "deep (high-risk required)"
     result["backend"] = data.get("backend", "t3")
     result["lead"] = data.get("lead", "gpt")
     result["ownPlan"], result["peerPlan"] = plans(data)
@@ -259,14 +261,17 @@ def last_start(events):
 
 
 def implementation(data, step):
-    scope = last_start(data["events"]).get("scope")
+    start = last_start(data["events"])
+    scope = start.get("scope")
     if not scope:
         return None  # Legacy, in-progress work must be reclassified before dispatch.
     part = "frontend" if scope == "frontend" or (scope == "mixed" and step == "built") else "backend"
     role = "neon" if part == "frontend" else "gpt"
     route = target(role) if data.get("backend", "t3") == "t3" else team_cast.route(ROLES[role])
+    small = (part == "backend" and bool(start.get("smallBackend"))
+             and data.get("risk") != "high" and data.get("lead") == "neon")
     return dict(scope=scope, part=part, role=role, target=route, record=step,
-                selfAllowed=data.get("lead", "gpt") == role)
+                selfAllowed=small or data.get("lead", "gpt") == role, smallBackend=small)
 
 
 def last_built(events):
@@ -320,13 +325,16 @@ def record(data, args, body, local=None):
         require(step != "plan-opus" or own in steps, "record your own plan first")
         event["requestId"] = args.request_id
     elif step == "upgrade":
-        require(not pending and set(s["next"]) & {"approval", "start"} and
-                args.tier and TIERS.index(args.tier) > TIERS.index(data["tier"]),
-                "can only upgrade a settled phase to a larger tier")
+        require(not pending and set(s["next"]) & {"approval", "start"} and args.tier,
+                "只能在待审批或允许开工时指定 --tier 升级")
+        raise_risk = (args.tier == data["tier"] and args.tier != "small"
+                      and args.risk == "high" and data.get("risk") != "high")
+        require(TIERS.index(args.tier) > TIERS.index(data["tier"]) or raise_risk,
+                "请提升任务等级，或为同级 medium、large 任务首次补标 --risk high")
     elif step == "changed":
         unfinished = bool(IMPLEMENTATION.intersection(s["next"])) and (
             data.get("result", {}).get("step") == "work" or not s.get("implementation")
-            or phase(events)[-1] == "backend-done")
+            or s["implementation"].get("smallBackend") or steps[-1] == "backend-done")
         require(not pending and (unfinished or (last_built(events) and
                 set(s["next"]) & {"review-pass", "pass"})), "只能作废本轮待核对的实施或已构建版本")
         if data.get("result"):
@@ -338,12 +346,24 @@ def record(data, args, body, local=None):
     if step == "start":
         require(args.scope, "请声明本轮 --scope frontend、backend 或 mixed，前端只能由 Gemini Neon 实施")
         event["scope"] = args.scope
-        if data.get("backend") == "agent-cast":
+        if args.small_backend:
+            require(data.get("risk") != "high", "高风险后端必须交 GPT 实施")
+            require(data.get("lead") == "neon", "仅 Neon 主控小块后端使用，GPT 主控默认可直接 --self")
+            require(args.scope != "frontend", "前端本来由 Neon 实施，无需 --small-backend")
+            event["smallBackend"] = True
+        if args.small_backend or data.get("backend") == "agent-cast":
             event["base"] = team_cast.head(Path.cwd())
+            require(not args.small_backend or event["base"] not in ("directory", "unborn"),
+                    "小块后端需要已提交的 Git 仓库，请先建立基线提交或交 GPT 实施")
     if step in ("facts", "upgrade"):
         require(args.tier, "missing --tier")
-        data["tier"] = "large" if data["full"] else args.tier
-        event["tier"] = data["tier"]
+        tier = "large" if data["full"] else args.tier
+        risk = args.risk or data.get("risk", "normal")
+        require(data.get("risk") != "high" or risk == "high", "不能将高风险任务降级为 normal")
+        require(risk != "high" or tier != "small",
+                "高风险任务涉及资金、权限与登录、删除或迁移数据、对外发送、写入外部/生产数据或部署配置，至少按 medium 处理")
+        data.update(tier=tier, risk=risk)
+        event.update(tier=tier, risk=risk)
     if step == "advice":
         require(args.purpose, "missing --purpose")
         event["purpose"] = args.purpose
@@ -355,10 +375,14 @@ def record(data, args, body, local=None):
         roles = (work["role"],)
         require(not args.self_built or work["selfAllowed"],
                 "前端只能由 Gemini Neon 实施，后端由 GPT 实施，请提供对应的委派回执")
+        if args.self_built and work["smallBackend"]:
+            team_cast.check_small_backend_limit(Path.cwd(), last_start(events)["base"])
     if step == own:
         event["role"] = s["lead"]
     report = None
     if step in team_review.STEPS:
+        if data.get("risk") == "high":
+            roles = ("deep",)
         build = last_built(events)
         report = team_review.assessment(body)
         if s["backend"] == "t3":
@@ -449,7 +473,7 @@ def native_brief(path, data, args, body):
     built = last_built(data["events"])
     require(args.revision == built["revision"], "审查版本不符")
     check_files(built)
-    role = "deep" if args.deep else "sol"
+    role = team_review.role(data, args.deep)
     if "brief" not in built:
         task = review_prompt(data, args.revision, body)
         built["brief"] = dict(role=role, task=task, clientRequestId="team-review-" + secrets.token_hex(12))
@@ -489,7 +513,7 @@ def prepare_job(data, args):
             built = last_built(data["events"])
             require(args.revision == built["revision"], "审查版本不符")
             check_files(built)
-            role = "deep" if args.deep else "sol"
+            role = team_review.role(data, args.deep)
         elif step == "work":
             folder = team_cast.work_folder(folder, args.workdir)
             role = work["role"]
@@ -563,6 +587,8 @@ def main():
     a.add_argument("step", nargs="?")
     a.add_argument("--full", action="store_true")
     a.add_argument("--tier", choices=TIERS)
+    a.add_argument("--risk", choices=("normal", "high"))
+    a.add_argument("--small-backend", action="store_true")
     a.add_argument("--revision")
     a.add_argument("--evidence")
     a.add_argument("--request-id")
@@ -577,6 +603,10 @@ def main():
     a.add_argument("--workdir")
     a.add_argument("--result")
     args = a.parse_args()
+    if args.risk and (args.cmd != "add" or args.step not in ("facts", "upgrade")):
+        a.error("--risk 仅用于 add ID facts 或 upgrade")
+    if args.small_backend and (args.cmd, args.step) != ("add", "start"):
+        a.error("--small-backend 仅用于 add ID start")
     if args.scope and (args.cmd, args.step) != ("add", "start"):
         a.error("--scope 仅用于 add ID start")
     if args.part and (args.cmd, args.step) != ("cast", "work"):

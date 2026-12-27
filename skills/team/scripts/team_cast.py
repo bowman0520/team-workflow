@@ -28,6 +28,56 @@ def head(folder):
     # New projects may not have their first commit yet.
     return git(folder, "rev-parse", "--revs-only", "HEAD").decode().strip() or "unborn"
 
+
+def check_small_backend_limit(folder, base):
+    """Count the whole worktree against the start commit, including staged and new files."""
+    handoff = "请记录 changed 后交 GPT 实施"
+    if not re.fullmatch(r"[0-9a-f]{40,64}", base) or head(folder) in ("directory", "unborn"):
+        raise ValueError("无法核实小块后端基线，" + handoff)
+    tracked: dict[bytes, int] = {}
+    for flags in ((), ("--cached",)):
+        raw = iter(git(folder, "diff", *flags, "--raw", "-z", base, "--").split(b"\0"))
+        for header in raw:
+            if not header:
+                continue
+            old, new, _, _, status = header[1:].split()
+            if old in (b"120000", b"160000") or new in (b"120000", b"160000"):
+                raise ValueError("小块后端含链接或特殊文件，" + handoff)
+            next(raw)  # Path, or source and destination for a rename/copy.
+            if status.startswith((b"R", b"C")):
+                next(raw)
+        rows = iter(git(folder, "diff", *flags, "--numstat", "-z", base, "--").split(b"\0"))
+        for row in rows:
+            if not row:
+                continue
+            added, deleted, name = row.split(b"\t", 2)
+            if b"-" in (added, deleted):
+                raise ValueError("小块后端含二进制改动，" + handoff)
+            if not name:  # With -z a rename has two NUL-separated names.
+                next(rows)
+                name = next(rows)
+            tracked[name] = max(tracked.get(name, 0), int(added) + int(deleted))
+    files = set(tracked)
+    lines = sum(tracked.values())
+    for name in git(folder, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+        if not name:
+            continue
+        files.add(name)
+        path = folder / os.fsdecode(name)
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError("小块后端含链接或特殊文件，" + handoff)
+            with path.open("rb") as stream:
+                for line in stream:
+                    if b"\0" in line:
+                        raise ValueError("小块后端含未跟踪二进制文件，" + handoff)
+                    lines += 1
+        except OSError as exc:
+            raise ValueError("无法读取未跟踪文件，" + handoff) from exc
+    if len(files) > 3 or lines > 50:
+        raise ValueError(f"小块后端实际 {len(files)} 文件 / {lines} 行，上限 3 文件 / 50 行，{handoff}")
+
+
 def changes(folder):
     if not (folder / ".git").exists():
         paths = []
@@ -73,6 +123,8 @@ def fingerprint(folder):
 def load_cast():
     # A fresh module per invocation. No changes to the upstream skill or its model defaults.
     spec = importlib.util.spec_from_file_location("team_agent_cast", SKILLS / "agent-cast/cast.py")
+    if spec is None or spec.loader is None:
+        raise ValueError("无法加载 agent-cast/cast.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
