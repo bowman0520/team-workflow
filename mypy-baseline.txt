@@ -1,0 +1,4 @@
+skills/team/scripts/team_cast.py:76: error: Argument 1 to "module_from_spec" has incompatible type "Optional[ModuleSpec]"; expected "ModuleSpec"  [arg-type]
+skills/team/scripts/team_cast.py:77: error: Item "None" of "Optional[ModuleSpec]" has no attribute "loader"  [union-attr]
+skills/team/scripts/team_cast.py:77: error: Item "None" of "Union[Loader, Any, None]" has no attribute "exec_module"  [union-attr]
+skills/team/scripts/team.py:246: error: Invalid index type "Optional[Any]" for "dict[str, tuple[str, str, str, str]]"; expected type "str"  [index]
