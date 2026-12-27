@@ -1,6 +1,6 @@
 interface:
   display_name: "team"
-  short_description: "手动调用，GPT 或 Neon 主控，GPT 实施，Sol 审查，Opus 需许可"
+  short_description: "手动调用，GPT 或 Neon 主控，Neon 写前端，GPT 写后端，Sol 审查，Opus 需许可"
   default_prompt: "$team "
 policy:
   allow_implicit_invocation: false

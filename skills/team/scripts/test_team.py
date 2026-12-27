@@ -105,6 +105,40 @@ class TeamRun(unittest.TestCase):
         self.ident = s["id"]
         self.assertEqual((s["lead"], s["ownPlan"], s["peerPlan"]), ("neon", "plan-neon", "plan-gpt"))
 
+    def test_frontend_requires_neon_including_rework(self):
+        self.facts("small")
+        self.add("approval")
+        self.assertIn("--scope", self.add("start", blocked=True))
+        for rev in ("first","fix"):
+            s = self.add("start", "--scope", "frontend")["implementation"]
+            self.assertEqual(s["target"]["model"], "gemini-4-neon")
+            self.assertEqual(s["target"]["options"], {"thought_level":"high"})
+            self.assertFalse(s["selfAllowed"])
+            for actor in ("gpt","self","polish","deep"):
+                self.build(actor, rev=rev, blocked=True)
+            self.build("neon", rev=rev)
+            self.accept("reject" if rev == "first" else "pass", rev=rev)
+
+    def test_neon_writes_frontend_in_mixed_task(self):
+        self.run_model("gemini-4-neon", "neon")
+        self.env["T3CODE_THREAD_ID"] = "neon"
+        self.ident = self.call("new", text="full stack")["id"]
+        self.facts("medium")
+        self.add("approval")
+        s = self.add("start", "--scope", "mixed")
+        self.assertEqual(s["implementation"]["role"], "gpt")
+        self.build("neon", blocked=True)
+        self.add("backend-done", "--self", blocked=True)
+        self.add("backend-done", actor="neon", blocked=True)
+        s = self.add("backend-done", actor="gpt")
+        self.assertTrue(s["implementation"]["selfAllowed"])
+        self.assertEqual(s["implementation"]["role"], "neon")
+        self.accept(blocked=True)
+        self.build("gpt", blocked=True)
+        self.build("self")
+        self.review("pass")
+        self.assertEqual(self.accept()["rounds"], 1)
+
     def test_neon_t3(self):
         self.neon_window()
         self.assert_question(self.facts("small"))
@@ -117,7 +151,7 @@ class TeamRun(unittest.TestCase):
         self.add("plan-gpt", actor="gpt")
         self.add("decision")
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.build("self", blocked=True)
         self.build("neon", blocked=True)
         self.build()
@@ -165,12 +199,12 @@ class TeamRun(unittest.TestCase):
         before = self.call("show", self.ident)
         self.run_model("gemini-4-neon", "wrong")
         self.env["T3CODE_THREAD_ID"] = "wrong"
-        self.assertIn("gemini-4-neon", self.add("start", blocked=True))
+        self.assertIn("gemini-4-neon", self.add("start", "--scope", "backend", blocked=True))
         self.assertEqual(self.call("show", self.ident), before)
         self.assertEqual(self.call("status", self.ident)["next"], ["start"])
         self.run_model("gpt-6.3-astra", "switched", effort="xhigh")
         self.env["T3CODE_THREAD_ID"] = "switched"
-        self.assertEqual(self.add("start")["rounds"], 1)
+        self.assertEqual(self.add("start", "--scope", "backend")["rounds"], 1)
 
     def test_unconfirmed_run_never_uses_default_or_another_thread(self):
         self.run_model(None, "unknown")
@@ -207,28 +241,28 @@ class TeamRun(unittest.TestCase):
     def test_small_self_build_without_review(self):
         s = self.facts("small")
         self.assertEqual((s["reviewer"], s["next"]), (None, ["approval"]))
-        self.add("start", blocked=True)
+        self.add("start", "--scope", "backend", blocked=True)
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.build("neon", blocked=True)
         self.build("self")
         self.assertEqual(self.call("status", self.ident)["next"], ["pass", "reject"])
         self.review("pass", blocked=True)
         s = self.accept()
         self.assertEqual((s["state"], s["opusReservations"]), ("accepted", 0))
-        self.add("start", blocked=True)
+        self.add("start", "--scope", "backend", blocked=True)
         self.assertEqual(self.call("show", self.ident)["events"][0]["text"], "测试请求")
 
     def test_medium_needs_separate_review(self):
         self.facts("medium")
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.add("note")
         self.add("advice", "--purpose", "copy", actor="neon")
         self.add("advice", actor="neon", blocked=True)
         self.add("advice", "--purpose", "report", actor="gpt", blocked=True)
         self.assertEqual(self.call("list")[0]["next"], ["built"])
-        self.add("start", blocked=True)
+        self.add("start", "--scope", "backend", blocked=True)
         self.build()
         self.call("review-brief", self.ident, "--revision", "build-A", text="范围与验收")
         self.accept(blocked=True)                      # medium cannot skip code review
@@ -243,13 +277,13 @@ class TeamRun(unittest.TestCase):
     def test_deep_review_and_receipt_reuse(self):
         self.facts("medium")
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         built = fake_receipt("gpt")
         self.add("built", "--revision", "r1", text=built)
         self.call("review-brief", self.ident, "--revision", "r1", "--deep", text="敏感改动")
         self.add("review-pass", "--revision", "r1", text=assessment(receipt=built), blocked=True)
         self.review("reject", actor="deep", rev="r1")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.add("built", "--revision", "r2", text=built, blocked=True)
         self.build("self", rev="r2")
         self.review("pass", rev="r2")
@@ -258,7 +292,7 @@ class TeamRun(unittest.TestCase):
     def test_shared_brief_and_followup(self):
         self.facts("medium")
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.build()
         def brief(rev="build-A", **kw):
             return self.call("review-brief", self.ident, "--revision", rev, "--deep",
@@ -285,7 +319,7 @@ class TeamRun(unittest.TestCase):
         self.assertIn("低风险", decide(payload.replace("建议", "退回"), blocked=True))
         self.add("review-pass", "--revision", "build-A", text=payload, blocked=True)
         decide(payload)
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.build(rev="V2")
         second = brief("V2")
         self.assertEqual(second["reviewMode"], "recheck")
@@ -299,7 +333,7 @@ class TeamRun(unittest.TestCase):
     def test_lead_verifies_findings(self):
         self.facts("medium")
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.build()
         self.call("review-brief", self.ident, "--revision", "build-A", text="核对测试")
         report = json.loads(fake_receipt("sol"))
@@ -318,15 +352,15 @@ class TeamRun(unittest.TestCase):
         self.facts("medium")
         self.add("approval")
         for i in range(2):
-            self.assertEqual(self.add("start")["rounds"], i + 1)
+            self.assertEqual(self.add("start", "--scope", "backend")["rounds"], i + 1)
             self.build()
             s = self.review("reject")
         self.assertEqual((s["state"], s["next"]), ("needs-user", ["extend"]))
-        self.add("start", blocked=True)
+        self.add("start", "--scope", "backend", blocked=True)
         self.add("extend", blocked=True)               # needs consent
         s = self.add("extend", "--consent", "user-msg-9")
         self.assertEqual((s["next"], s["roundLimit"]), (["start"], 3))
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.build()
         self.review("pass")
         s = self.accept("reject")
@@ -347,7 +381,7 @@ class TeamRun(unittest.TestCase):
         self.add("decision")
         self.add("reserve-opus", "--consent", "u1", blocked=True)
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.build()
         self.review("pass")
         self.accept()
@@ -467,7 +501,7 @@ class TeamRun(unittest.TestCase):
         self.add("approval")
         s = self.add("upgrade", "--tier", "large")
         self.assert_question(s)
-        self.add("start", blocked=True)
+        self.add("start", "--scope", "backend", blocked=True)
 
     def test_targets(self):
         t = self.call("targets")

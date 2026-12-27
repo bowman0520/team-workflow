@@ -135,6 +135,10 @@ def invoke(job, body, review_prompt=None):
             raise ValueError("缺少只读审查任务书")
         prompt = review_prompt
     else:
+        if job["step"] == "work":
+            boundary = ("仅实施前端及其测试，禁止修改后端。" if job["role"] == "neon" else
+                        "仅实施非前端部分，禁止编写或修改前端代码、页面、样式、交互、客户端请求和前端测试。")
+            body = boundary + "跨范围问题只列出位置和原因，交主控重新分工。\n" + body
         prompt = cast.compose_prompt(scene, str(folder), body +
                                      "\n禁止继续委派、调用 /team、读取凭据或访问生产数据。")
     # Upstream discards agy's raw metadata and can accept text from a nonzero exit.

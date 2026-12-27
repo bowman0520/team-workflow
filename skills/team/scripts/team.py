@@ -26,7 +26,7 @@ ROLES = {
     "gpt": ("codex", "gpt-6.3-astra", "reasoningEffort", "high"),       # 实施、独立规划
     "deep": ("codex", "gpt-6.3-astra", "reasoningEffort", "xhigh"),     # 敏感文件审查
     "sol": ("codex", "gpt-6.2-sol", "reasoningEffort", "high"),         # 常规代码审查
-    "neon": ("antigravity", "gemini-4-neon", "thought_level", "high"),  # 第二方案、文案、观感
+    "neon": ("antigravity", "gemini-4-neon", "thought_level", "high"),  # 前端实施与返工、第二方案、文案、观感
     "polish": ("antigravity", "gemini-4-neon", "thought_level", "medium"),  # 汇报润色
     "opus": ("antigravity", "claude-opus-5-5", "thought_level", "high"),    # 仅凭用户许可
 }
@@ -41,7 +41,7 @@ OPUS_QUESTION = {
 SIDE = ("note", "closeout", "cast-failed", "advice", "reserve-opus", "plan-opus", "opinion", "opus-failed")
 # Required roles for both transports.
 ACTORS = {"plan-gpt": ("gpt",), "plan-neon": ("neon",), "plan-opus": ("opus",), "opinion": ("opus",),
-          "built": ("gpt",), "review-pass": ("sol", "deep"),
+          "review-pass": ("sol", "deep"),
           "review-reject": ("sol", "deep"), "advice": ("neon", "polish")}
 
 
@@ -165,6 +165,8 @@ def next_steps(data):
     if last in ("approval", "extend", "reject", "review-reject", "changed"):
         return {"start"} if starts < round_limit(events) else {"extend"}
     if last == "start":
+        return {"backend-done" if last_start(events).get("scope") == "mixed" else "built"}
+    if last == "backend-done":
         return {"built"}
     if last == "built":
         return {"pass", "reject"} if data["tier"] == "small" else {"review-pass", "review-reject"}
@@ -196,6 +198,8 @@ def status(data):
     result["backend"] = data.get("backend", "t3")
     result["lead"] = data.get("lead", "gpt")
     result["ownPlan"], result["peerPlan"] = plans(data)
+    if set(choices) & IMPLEMENTATION:
+        result["implementation"] = implementation(data, choices[0])
     if "review-pass" in choices:
         built = last_built(events)
         result["reviewMode"] = team_review.mode(events)
@@ -238,12 +242,31 @@ def receipt(body, roles):
                 opts.get(key) == level):
             matched = name
             break
-    require(matched, "unexpected provider, model or effort; expected " + "/".join(roles))
+    if matched is None:
+        raise ValueError("unexpected provider, model or effort; expected " + "/".join(roles))
     require(r.get("status") == "completed" and not r.get("hasPendingChildRuns") and
             all(isinstance(r.get(k), str) and r[k].strip() for k in ("taskId", "summary")),
             "missing completed task id or summary")
     return dict(role=matched, taskId=r["taskId"], executedModel=r["executedModel"],
                 effort=ROLES[matched][3], text=r["summary"].strip())
+
+
+IMPLEMENTATION = {"backend-done", "built"}
+
+
+def last_start(events):
+    return next(e for e in reversed(events) if e["step"] == "start")
+
+
+def implementation(data, step):
+    scope = last_start(data["events"]).get("scope")
+    if not scope:
+        return None  # Legacy, in-progress work must be reclassified before dispatch.
+    part = "frontend" if scope == "frontend" or (scope == "mixed" and step == "built") else "backend"
+    role = "neon" if part == "frontend" else "gpt"
+    route = target(role) if data.get("backend", "t3") == "t3" else team_cast.route(ROLES[role])
+    return dict(scope=scope, part=part, role=role, target=route, record=step,
+                selfAllowed=data.get("lead", "gpt") == role)
 
 
 def last_built(events):
@@ -301,7 +324,9 @@ def record(data, args, body, local=None):
                 args.tier and TIERS.index(args.tier) > TIERS.index(data["tier"]),
                 "can only upgrade a settled phase to a larger tier")
     elif step == "changed":
-        unfinished = data.get("result", {}).get("step") == "work" and s["next"] == ["built"]
+        unfinished = bool(IMPLEMENTATION.intersection(s["next"])) and (
+            data.get("result", {}).get("step") == "work" or not s.get("implementation")
+            or phase(events)[-1] == "backend-done")
         require(not pending and (unfinished or (last_built(events) and
                 set(s["next"]) & {"review-pass", "pass"})), "只能作废本轮待核对的实施或已构建版本")
         if data.get("result"):
@@ -310,8 +335,11 @@ def record(data, args, body, local=None):
         require(s.get("closeout") == "neat-freak", "验收通过后只收尾一次")
     elif step not in ("note", "advice") and not late_peer:
         require(step in s["next"], "unexpected step: " + step + " " + json.dumps(s))
-    if step == "start" and data.get("backend") == "agent-cast":
-        event["base"] = team_cast.head(Path.cwd())
+    if step == "start":
+        require(args.scope, "请声明本轮 --scope frontend、backend 或 mixed，前端只能由 Gemini Neon 实施")
+        event["scope"] = args.scope
+        if data.get("backend") == "agent-cast":
+            event["base"] = team_cast.head(Path.cwd())
     if step in ("facts", "upgrade"):
         require(args.tier, "missing --tier")
         data["tier"] = "large" if data["full"] else args.tier
@@ -319,8 +347,14 @@ def record(data, args, body, local=None):
     if step == "advice":
         require(args.purpose, "missing --purpose")
         event["purpose"] = args.purpose
-    if step == "built" and args.self_built:
-        require(s["lead"] == "gpt", "Neon 主控需由 GPT 6.3 实施，请提供独立实施回执")
+    roles = ACTORS.get(step)
+    if step in IMPLEMENTATION:
+        work = s.get("implementation")
+        require(work, "旧任务缺少范围，请核对原委派，记录 changed 后重新分工")
+        event["part"] = work["part"]
+        roles = (work["role"],)
+        require(not args.self_built or work["selfAllowed"],
+                "前端只能由 Gemini Neon 实施，后端由 GPT 实施，请提供对应的委派回执")
     if step == own:
         event["role"] = s["lead"]
     report = None
@@ -331,27 +365,27 @@ def record(data, args, body, local=None):
             # Tasks already built before this upgrade may have an outstanding native review.
             require(build.get("brief") or "reviewMode" not in build, "请先用 review-brief 生成本轮审查任务书")
             body = json.dumps(report.get("receipt"))
-    if step in ACTORS and step != own and not (step == "built" and args.self_built):
+    if roles and step != own and not (step in IMPLEMENTATION and args.self_built):
         if data.get("backend") == "agent-cast":
             if local is None:
                 local = data.get("result")
                 require(local and args.result == local["taskId"], "请使用本次 T cast 生成的 --result")
-                require(local["step"] == ("work" if step == "built" else "review")
-                        and step in ("built", "review-pass", "review-reject"), "回执阶段不符")
+                require(local["step"] == ("work" if step in IMPLEMENTATION else "review")
+                        and (step in IMPLEMENTATION or step in team_review.STEPS), "回执阶段不符")
                 if local["step"] == "review":
                     require(local["revision"] == args.revision, "回执版本不符")
                 event["assessment"] = body
                 data.pop("result")
-            require(local["role"] in ACTORS[step], "回执角色不符")
+            require(local["role"] in roles, "回执角色不符")
             event.update({k: v for k, v in local.items() if k not in ("step", "revision")})
         else:
-            event.update(receipt(body, ACTORS[step]))
+            event.update(receipt(body, roles))
         require(not any(e.get("taskId") == event["taskId"] for e in events),
                 "cannot reuse a task receipt")
     else:
         event["text"] = body
-        if step == "built":
-            event["role"] = "self"
+        if step in IMPLEMENTATION:
+            event.update(role=s["lead"], selfBuilt=True)
     if step in ("built", "review-pass", "review-reject", "pass", "reject"):
         require(args.revision and args.revision.strip(), "missing --revision")
         event["revision"] = args.revision.strip()
@@ -442,7 +476,14 @@ def prepare_job(data, args):
                 and not state["pendingOpus"], "请先完成分级、模式选择和待处理授权")
         role = "polish" if args.purpose in ("brief", "report") else "neon"
     else:
-        expected = {"review": "review-pass", "work": "built"}.get(step, step)
+        if step == "work":
+            work = state.get("implementation")
+            require(work, "尚未按范围开工或实施已完成，请核对 status")
+            require(args.part == work["part"] or (not args.part and work["scope"] != "mixed"),
+                    "请按当前分工指定 --part " + work["part"])
+            expected = work["record"]
+        else:
+            expected = "review-pass" if step == "review" else step
         require(expected in state["next"], "该阶段尚未授权或已完成，请查看 status")
         if step == "review":
             built = last_built(data["events"])
@@ -451,7 +492,7 @@ def prepare_job(data, args):
             role = "deep" if args.deep else "sol"
         elif step == "work":
             folder = team_cast.work_folder(folder, args.workdir)
-            role = "gpt"
+            role = work["role"]
         elif step in ("opinion", "plan-opus"):
             require(state["pendingOpus"] and args.request_id == state["pendingOpus"],
                     "需要本次 Opus 许可对应的 request-id")
@@ -531,9 +572,15 @@ def main():
     a.add_argument("--purpose", choices=["copy", "visual", "brief", "report"])
     a.add_argument("--self", dest="self_built", action="store_true")
     a.add_argument("--deep", action="store_true")
+    a.add_argument("--scope", choices=["frontend", "backend", "mixed"])
+    a.add_argument("--part", choices=["frontend", "backend"])
     a.add_argument("--workdir")
     a.add_argument("--result")
     args = a.parse_args()
+    if args.scope and (args.cmd, args.step) != ("add", "start"):
+        a.error("--scope 仅用于 add ID start")
+    if args.part and (args.cmd, args.step) != ("cast", "work"):
+        a.error("--part 仅用于 cast ID work")
     if args.cmd == "add" and not args.step:
         a.error("missing step")
     if args.cmd == "doctor":
@@ -608,7 +655,7 @@ def main():
             return None
         if data.get("result") and args.step not in ("note", "changed"):
             require(args.result == data["result"]["taskId"] and not args.self_built and
-                    args.step in ("built", "review-pass", "review-reject"), "请先核对 pendingResult")
+                    (args.step in IMPLEMENTATION or args.step in team_review.STEPS), "请先核对 pendingResult")
         result = record(data, args, body)
         save(path, data)
         return result

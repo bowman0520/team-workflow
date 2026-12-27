@@ -26,6 +26,10 @@ if mode == "wait":
 if mode == "mutate":
     pathlib.Path("extra.txt").write_text("unexpected")
 if "-p" in args:
+    task = args[args.index("-p")+1]
+    if "fixture-ui" in task:
+        assert "仅实施前端" in task and "gemini-4-neon-high" in args
+        pathlib.Path("ui.css").write_text("body { color: blue; }")
     data = dict(response="fixture proposal", conversation_id=session)
     if mode != "no-model":
         data["model"] = args[args.index("--model")+1] if mode != "wrong" else "other"
@@ -98,7 +102,7 @@ class Standalone(unittest.TestCase):
     def start(self):
         self.facts("medium")
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         (self.home/"index.txt").write_text("modified")
         self.build("self")
 
@@ -117,6 +121,59 @@ class Standalone(unittest.TestCase):
         self.env.pop("CODEX_THREAD_ID")
         self.env.update(ANTIGRAVITY_CONVERSATION_ID=session, ANTIGRAVITY_AGENT="1",
                         ANTIGRAVITY_ROOT_CONVERSATION_ID=session)
+
+    def test_codex_delegates_frontend_only_to_neon(self):
+        self.facts("small")
+        self.add("approval")
+        self.add("start", "--scope", "frontend")
+        self.build("self", blocked=True)
+        copy = self.root / "frontend"
+        self.git("clone", "--no-local", ".", str(copy))
+        result = self.cast("work", "--workdir", str(copy), text="fixture-ui")["receipt"]
+        self.assertEqual(result["executedModel"], "gemini-4-neon-high")
+        self.assertFalse((self.home/"ui.css").exists())
+        (self.home/"ui.css").write_bytes((copy/"ui.css").read_bytes())
+        self.add("built", "--revision", "v1", "--result", result["taskId"])
+        self.accept(rev="v1")
+
+    def test_mixed_work_cannot_skip_or_swap_receipts(self):
+        self.facts("medium")
+        self.add("approval")
+        self.add("start", "--scope", "mixed")
+        for part, model in (("backend","gpt-6.3-astra"), ("frontend","gemini-4-neon-high")):
+            copy = self.root / part
+            self.git("clone", "--no-local", ".", str(copy))
+            self.cast("work", "--workdir", str(copy), blocked=True)
+            wrong = "backend" if part == "frontend" else "frontend"
+            self.cast("work", "--part", wrong, "--workdir", str(copy), blocked=True)
+            result = self.cast("work", "--part", part, "--workdir", str(copy),
+                               text="fixture-ui" if part == "frontend" else "do-work")["receipt"]
+            self.assertEqual(result["executedModel"], model)
+            if part == "backend":
+                self.assertIn("禁止编写或修改前端", (self.root/"last-prompt").read_text())
+                (self.home/"new.txt").write_bytes((copy/"new.txt").read_bytes())
+                self.add("built", "--revision", "r", "--result", result["taskId"], blocked=True)
+                self.add("backend-done", "--result", result["taskId"])
+            else:
+                (self.home/"ui.css").write_bytes((copy/"ui.css").read_bytes())
+                s = self.add("built", "--revision", "r", "--result", result["taskId"])
+                self.assertIn("review-pass", s["next"])
+                self.assertEqual(s["rounds"], 1)
+        self.assertEqual(len((self.root/"calls").read_text().splitlines()), 2)
+
+    def test_standalone_neon_writes_own_frontend(self):
+        self.use_agy()
+        def run(*args, **kwargs):
+            self.observe()
+            return test_team.TeamRun.call(self, *args, **kwargs)
+        self.call = run
+        self.ident = self.call("new", text="frontend")["id"]
+        self.facts("small")
+        self.add("approval")
+        self.add("start", "--scope", "frontend")
+        self.build("self")
+        self.accept()
+        self.assertFalse((self.root/"calls").exists())
 
     def test_neon_local_end_to_end(self):
         self.use_agy()
@@ -138,7 +195,7 @@ class Standalone(unittest.TestCase):
         self.assertEqual(result["status"]["next"], ["decision"])
         self.add("decision")
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.build("self", blocked=True)
         copy = self.root / "neon-copy"
         self.git("clone", "--no-local", ".", str(copy))
@@ -159,7 +216,7 @@ class Standalone(unittest.TestCase):
         self.ident = self.call("new", text="fresh")["id"]
         self.facts("small")
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         copy = self.root / "copy"
         copy.mkdir()
         src = self.home / "source"
@@ -211,7 +268,7 @@ class Standalone(unittest.TestCase):
         self.assertEqual(reply["receipt"]["executedModel"], "gemini-4-neon-medium")
         self.cast("work", blocked=True)
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.cast("work", "--workdir", str(self.home), blocked=True)
         copy = self.root / "copy"
         self.git("clone", "--no-local", ".", str(copy))
@@ -307,7 +364,7 @@ class Standalone(unittest.TestCase):
     def test_recheck_only_after_completed_review(self):
         self.start()
         self.add("changed")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.build("self", rev="V2")
         self.assertEqual(self.status()["reviewMode"], "first")
         self.call("review-brief", self.ident, "--revision", "V2", text="test", blocked=True)
@@ -322,7 +379,7 @@ class Standalone(unittest.TestCase):
         spec = test_team.assessment(("1","中","退回","重启后恢复失败"))
         self.add("review-reject", "--revision", "V2", "--result", rid, text=spec)
         self.add("extend", "--consent", "user-extra-round")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.build("self", rev="V3")
         del self.env["REPORT"]
         rid2 = self.cast("review", "--revision", "V3", text="已补重启恢复测试")["receipt"]["taskId"]
@@ -350,13 +407,13 @@ class Standalone(unittest.TestCase):
     def test_incomplete_work_requires_new_round(self):
         self.facts("medium")
         self.add("approval")
-        self.add("start")
+        self.add("start", "--scope", "backend")
         copy = self.root / "copy"
         self.git("clone", "--no-local", ".", str(copy))
         self.cast("work", "--workdir", str(copy), text="do-work")
         self.assertEqual(self.add("changed", text="partial result")["next"], ["start"])
         self.assertTrue((copy / "new.txt").is_file())
-        self.add("start")
+        self.add("start", "--scope", "backend")
         self.cast("work", "--workdir", str(copy), blocked=True)
         self.build("self")
 
